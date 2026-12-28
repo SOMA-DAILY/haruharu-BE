@@ -1,6 +1,5 @@
-"""알림 채널(#390, #411, #469). 실패·데드라인 초과를 구조화 로그로 남기고, 웹훅 URL 이 설정돼 있으면 Slack 또는 Discord 로도 보낸다.
+"""배치 알림 채널과 방 배치 장애 정책. 구조화 로그를 남기고 설정된 Slack 또는 Discord 웹훅으로 보낸다.
 
-Airflow 는 '언제 알릴지'(on_failure_callback, DeadlineAlert)를 제공하고, '어디로'만 여기서 정한다.
 Airflow 자신이 죽은 경우는 이 코드로 감지할 수 없다 — 그건 외부 헬스체크(인프라 이슈) 몫.
 """
 from __future__ import annotations
@@ -9,11 +8,16 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime, timedelta
-from urllib.parse import urlsplit
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
+
+from airflow.sdk import Variable
+
+from haruharu_batch import BatchExecutionFailed, five_minute_bucket_for
 
 log = logging.getLogger("haruharu.alerts")
+
 
 def _field(obj: Any, *names: str) -> Any:
     """dag_run 이 객체(태스크 컨텍스트)일 수도, dict(데드라인 콜백 컨텍스트)일 수도 있어 둘 다 읽는다."""
@@ -34,9 +38,10 @@ _TRUNCATED_TAIL = "\n…(truncated)```"
 # 알림(로그·Slack)에 싣는 필드 화이트리스트. 예외 원문·exit_message 같은 자유 텍스트는 아예 싣지 않는다 —
 # 상세는 Airflow 태스크 로그에 이미 있고, 여기 실으면 PII·내부정보가 구조화 로그와 외부 SaaS 로 복제된다.
 ALERT_FIELDS = ("event", "dag_id", "run_id", "run_state", "failed_task", "deadline_time", "deadline_minutes",
-                "outage_minutes")
+                "outage_minutes", "bucket", "attempt", "execution_id", "batch_status", "failed_room_count",
+                "transition_room_ids", "resolve_room_ids", "previous_event")
 DEADLINE_INCLUDE_BACKFILL_ENV = "HARUHARU_ALERT_DEADLINE_INCLUDE_BACKFILL"
-# room_reconcile(#469) 실패 알림 주기(분). '마지막 성공 이후 이만큼' 부터, 이 간격마다 한 번 알린다. 로컬 실험 시 줄인다.
+# 최초 장애는 즉시 알리고 같은 장애의 반복 통지만 제한한다.
 RECONCILE_ALERT_PERIOD_ENV = "HARUHARU_RECONCILE_ALERT_PERIOD_MINUTES"
 
 
@@ -101,19 +106,25 @@ def _post_webhook(text: str) -> str | None:
         return None
 
 
-def notify(event: str, **fields: Any) -> None:
+def notify(event: str, **fields: Any) -> bool:
     """구조화 로그 1줄(항상) + 웹훅(선택, Slack/Discord). ALERT_FIELDS 밖의 필드는 버린다(로그에도 안 남긴다).
 
-    로그는 Datadog 등에서 event 키로 필터할 수 있게 JSON 한 줄이다.
+    웹훅이 설정됐지만 전달하지 못했을 때만 False를 반환한다.
     """
     dropped = sorted(k for k in fields if k not in ALERT_FIELDS)
     payload = {"event": event, **{k: (str(v) if v is not None else None) for k, v in fields.items() if k in ALERT_FIELDS}}
     line = json.dumps(payload, ensure_ascii=False)
-    log.error(line)
+    if event == "ROOM_RECONCILE_RECOVERED":
+        log.info(line)
+    else:
+        log.error(line)
     if dropped:
         log.debug("알림에서 제외한 필드(화이트리스트 밖): %s", dropped)
-    sent = _post_webhook(f"[haruharu-airflow] {event}\n```{line}```")
-    log.info("알림 채널: webhook=%s", sent or "skipped(no webhook)")
+    title = ROOM_ALERT_TITLES.get(event, event)
+    sent = _post_webhook(f"[haruharu-airflow] {title}\n```{line}```")
+    configured = bool(os.environ.get(SLACK_WEBHOOK_ENV, "").strip())
+    log.info("알림 채널: webhook=%s", sent or ("failed" if configured else "skipped(no webhook)"))
+    return bool(sent) or not configured
 
 
 def dag_failed(context: dict[str, Any]) -> None:
@@ -152,90 +163,119 @@ async def deadline_missed(**kwargs: Any) -> None:
     )
 
 
-def _reconcile_alert_period() -> timedelta:
-    return timedelta(minutes=int(os.environ.get(RECONCILE_ALERT_PERIOD_ENV, "30")))
+ROOM_INCIDENT_KEY = "haruharu_room_reconcile_incident"
+ROOM_SAMPLE_LIMIT = 10
+ROOM_ALERT_TITLES = {
+    "ROOM_RECONCILE_START_FAILED": "방 배치 요청 실패 · 앱 대체 실행 여부 확인",
+    "ROOM_RECONCILE_POLL_FAILED": "방 배치 상태 조회 실패 · 실행 이력 확인",
+    "ROOM_RECONCILE_JOB_FAILED": "방 배치 실행 실패 · 실행 ID로 원인 확인",
+    "ROOM_RECONCILE_PARTIAL_FAILED": "방 배치 부분 실패 · 상태 전이(transition)와 최종 선택(resolve) 확인",
+    "ROOM_RECONCILE_RECOVERED": "방 배치 정상화 · 이전에 실패한 방의 매칭 결과는 별도 확인",
+}
 
 
-def should_alert_outage(logical_date: datetime | None, prev_success_start: datetime | None,
-                        prev_run_logical_date: datetime | None, period: timedelta | None = None) -> bool:
-    """5분 주기 DAG 의 실패 알림을 '연속 실패가 period 이상 이어질 때, period 마다 한 번' 으로 줄인다(#469).
-
-    상태(카운터·변수)를 저장하지 않는다 — Airflow 가 주는 '마지막 성공 run 의 시작 시각' 과 '직전 run 의 logical_date' 로 판단한다.
-      outage = 이번 run logical_date − 마지막 성공 run 시작 시각
-    floor(outage / period) 가 **직전 run 보다 커진 run**(= period 의 새 배수를 처음 넘은 run)에서만 알린다 → 장애 30·60·90분… 에 한 건씩.
-    좁은 시간 창(outage % period < 5분)으로 판단하면 run 이 밀리거나 건너뛰어질 때(catchup=False·max_active_runs=1) 창을 계속 놓쳐
-    지속 장애를 영영 못 알릴 수 있다(Codex 리뷰). 경계 통과로 판단하면 run 간격과 무관하게 주기마다 반드시 한 번 알린다.
-    30분 안에 회복한 일시 장애는 알리지 않는다(그동안 같은 bucket 은 앱 cron 폴백이 처리한다).
-
-    - logical_date 없음: 기준을 잡을 수 없으니 바로 알린다(수동 run 판별은 호출자가 run_type 으로 먼저 한다).
-    - 이전 성공 없음(첫 배포 직후 설정 오류 등): 첫 실패에서 알리고, 이후 벽시계 period 경계를 넘을 때마다 한 번.
-    - 직전 run 이 마지막 성공 run 자신(또는 없음)인데 이미 period 를 넘었다(스케줄러 정지 후 재개 등): 바로 알린다.
-    """
-    if logical_date is None:
-        return True
-    period = period or _reconcile_alert_period()
-    if prev_success_start is None:
-        if prev_run_logical_date is None:
-            return True
-        return _wall_clock_periods(logical_date, period) > _wall_clock_periods(prev_run_logical_date, period)
-    periods_now = _elapsed_periods(logical_date - prev_success_start, period)
-    if periods_now < 1:
-        return False
-    if prev_run_logical_date is None or prev_run_logical_date <= prev_success_start:
-        return True
-    return periods_now > _elapsed_periods(prev_run_logical_date - prev_success_start, period)
+def _reminder_seconds() -> int:
+    try:
+        minutes = int(os.environ.get(RECONCILE_ALERT_PERIOD_ENV, "30"))
+        if minutes > 0:
+            return minutes * 60
+    except ValueError:
+        pass
+    log.warning("유효하지 않은 방 배치 재알림 주기 — 기본 30분 적용")
+    return 1800
 
 
-def _elapsed_periods(elapsed: timedelta, period: timedelta) -> int:
-    # Airflow 가 주는 값은 pendulum DateTime 이라 빼면 pendulum Interval 이 된다. Interval 과 timedelta 의 % · // 연산은
-    # AttributeError 가 나므로(실제 연동 검증에서 확인) 초 단위 실수로만 계산한다.
-    return int(elapsed.total_seconds() // period.total_seconds())
+def _observe(context: dict[str, Any], event: str | None, *, targets: dict | None = None, **fields: Any) -> None:
+    """정기 실행은 max_active_runs=1로 직렬화된다. 수동 실행·백필은 정기 장애를 열거나 닫지 않는다."""
+    run = context.get("dag_run")
+    run_type = _field(run, "run_type")
+    scheduled = getattr(run_type, "value", run_type) == "scheduled"
+    at = _field(run, "run_after") or context.get("data_interval_end") or context.get("logical_date")
+    if isinstance(at, datetime):
+        fields["bucket"] = five_minute_bucket_for(at)
+    fields.update(dag_id=_field(run, "dag_id"), run_id=_field(run, "run_id", "dag_run_id"))
+    if not scheduled:
+        if event:
+            notify(event, **fields)
+        return
 
+    # 이전 태스크의 성공만으로는 부분 실패 여부를 알 수 없다. 프로세스 교체 후에도 마지막 통지를 기억한다.
+    started = _field(run, "start_date") or at or datetime.now(timezone.utc)
+    now = int(started.timestamp())
+    try:
+        previous = Variable.get(ROOM_INCIDENT_KEY, default=None, deserialize_json=True) or {}
+        since = int(previous.get("since", now))
+        last_sent = int(previous.get("last_sent", 0))
+        previous_event = previous.get("event")
+    except Exception as exc:  # 상태를 읽지 못해도 실패 자체는 알린다.
+        log.warning("방 배치 알림 상태 조회 실패: %s", type(exc).__name__)
+        if event:
+            notify(event, **fields)
+        return
 
-def _wall_clock_periods(moment: datetime, period: timedelta) -> int:
-    return int(moment.timestamp() // period.total_seconds())
+    fields["outage_minutes"] = max(0, (now - since) // 60)
+    if event is None:
+        if not previous_event:
+            return
+        event = "ROOM_RECONCILE_RECOVERED"
+        fields["previous_event"] = previous_event
+        next_state = {}
+    else:
+        same = previous_event == event and previous.get("targets") == targets
+        if same and now - last_sent < _reminder_seconds():
+            log.info("방 배치 동일 장애 재알림 대기: event=%s run_id=%s", event, fields["run_id"])
+            return
+        next_state = {"event": event, "targets": targets, "since": since, "last_sent": now}
 
-
-def _is_manual(dag_run: Any) -> bool:
-    run_type = _field(dag_run, "run_type")
-    return str(getattr(run_type, "value", run_type)) == "manual"
-
-
-def _resolved_datetime(value: Any) -> datetime | None:
-    """Airflow 는 prev_start_date_success 를 lazy_object_proxy.Proxy 로 준다. None 을 감싼 Proxy 는 `is None` 이 False 라
-    isinstance 로 실제 값을 가린다(Proxy 는 __class__ 를 대상 타입으로 위장한다). 조회 실패 예외는 호출자에게 그대로 올린다."""
-    return value if isinstance(value, datetime) else None
+    # 웹훅 실패 시 다음 관측에서 다시 시도한다. 알림 문제로 성공한 배치를 실패시키지 않는다.
+    if notify(event, **fields):
+        try:
+            Variable.set(ROOM_INCIDENT_KEY, next_state, serialize_json=True)
+        except Exception as exc:
+            log.warning("방 배치 알림 상태 저장 실패: %s", type(exc).__name__)
 
 
 def room_reconcile_task_failed(context: dict[str, Any]) -> None:
-    """room_reconcile 태스크 on_failure_callback — 재시도를 다 소진하고 태스크가 실패로 확정될 때(태스크를 실행한 프로세스에서).
-
-    run 마다 부르지만 웹훅은 수동 run 이거나 should_alert_outage 를 통과한 run 만 보낸다. 억제한 실패도 태스크 로그에는 남긴다.
-    """
-    dag_run = context.get("dag_run")
+    """재시도 중에는 실행되지 않는 태스크 최종 실패 콜백."""
     ti = context.get("task_instance")
-    logical_date = _resolved_datetime(context.get("logical_date") or _field(dag_run, "logical_date"))
-    # 사람이 직접 돌린 run 은 바로 알린다. API 로 logical_date 를 지정한 수동 run 도 있어 logical_date 유무로는 판별할 수 없다.
-    manual = _is_manual(dag_run)
-    prev_success_start = None
+    task = _field(ti, "task_id")
+    error = context.get("exception")
+    fields: dict[str, Any] = {"failed_task": task, "attempt": _field(ti, "try_number")}
+    if isinstance(error, BatchExecutionFailed):
+        event = "ROOM_RECONCILE_JOB_FAILED"
+        fields.update(execution_id=error.execution_id, batch_status=error.status)
+    elif task == "start_job":
+        event = "ROOM_RECONCILE_START_FAILED"
+    else:
+        event = "ROOM_RECONCILE_POLL_FAILED"
+        try:
+            fields["execution_id"] = ti.xcom_pull(task_ids="start_job")
+        except Exception as exc:
+            log.warning("방 배치 실행 ID 조회 실패: %s", type(exc).__name__)
+    _observe(context, event, **fields)
+
+
+def _room_ids(values: Any) -> list[int]:
+    if not isinstance(values, list) or any(type(i) is not int or i <= 0 for i in values):
+        raise ValueError("invalid room ids")
+    return sorted(set(values))
+
+
+def room_reconcile_completed(context: dict[str, Any], execution_id: int, failures: dict | None) -> None:
+    """COMPLETED여도 일부 방이 실패했으면 장애가 끝나지 않았다."""
+    fields = {"execution_id": execution_id, "batch_status": "COMPLETED"}
     try:
-        prev_success_start = _resolved_datetime(context.get("prev_start_date_success"))
-        prev_run = ti.get_previous_dagrun() if ti is not None and logical_date is not None else None
-        prev_run_logical_date = _resolved_datetime(_field(prev_run, "logical_date"))
-        alert = manual or should_alert_outage(logical_date, prev_success_start, prev_run_logical_date)
-    except Exception as e:  # noqa: BLE001 — 억제 근거를 못 구하면 조용히 삼키지 않고 알린다
-        log.warning("이전 run 조회 실패 — 억제하지 않고 알린다: %s", type(e).__name__)
-        prev_success_start, alert = None, True
-    outage_minutes = (int((logical_date - prev_success_start).total_seconds() // 60)
-                      if logical_date and prev_success_start else None)
-    if not alert:
-        log.info("room_reconcile 실패 알림 억제: outage_minutes=%s run_id=%s", outage_minutes,
-                 _field(dag_run, "run_id", "dag_run_id"))
+        transition = _room_ids(failures["transition"]) if failures is not None else []
+        resolve = _room_ids(failures["resolve"]) if failures is not None else []
+    except (KeyError, TypeError, ValueError) as exc:
+        log.warning("방 배치 부분 실패 내역 해석 실패: %s", type(exc).__name__)
+        _observe(context, "ROOM_RECONCILE_POLL_FAILED", **fields)
         return
-    notify(
-        "ROOM_RECONCILE_FAILED",
-        dag_id=_field(dag_run, "dag_id"),
-        run_id=_field(dag_run, "run_id", "dag_run_id"),
-        failed_task=_field(ti, "task_id"),
-        outage_minutes=outage_minutes,
-    )
+    if not transition and not resolve:
+        _observe(context, None, **fields)
+        return
+    _observe(context, "ROOM_RECONCILE_PARTIAL_FAILED",
+             targets={"transition": transition, "resolve": resolve},
+             failed_room_count=len(set(transition).union(resolve)),
+             transition_room_ids=transition[:ROOM_SAMPLE_LIMIT],
+             resolve_room_ids=resolve[:ROOM_SAMPLE_LIMIT], **fields)

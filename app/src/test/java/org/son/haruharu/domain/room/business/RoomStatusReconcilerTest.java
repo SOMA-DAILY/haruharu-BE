@@ -59,7 +59,7 @@ class RoomStatusReconcilerTest {
         given(roomReader.getReconcilable()).willReturn(List.of(room(1L), room(2L), room(3L)));
         given(transitionService.transition(any(), eq(NOW))).willReturn(true, false, true);
 
-        assertThat(reconciler.reconcile(NOW)).isEqualTo(2);
+        assertThat(reconciler.reconcile(NOW)).isEqualTo(new RoomStatusReconciler.Result(2, List.of(), List.of()));
         then(transitionService).should(times(3)).transition(any(), eq(NOW));
     }
 
@@ -71,7 +71,7 @@ class RoomStatusReconcilerTest {
                 .willThrow(new RuntimeException("flush 실패"))
                 .willReturn(true);
 
-        assertThat(reconciler.reconcile(NOW)).isEqualTo(1);
+        assertThat(reconciler.reconcile(NOW)).isEqualTo(new RoomStatusReconciler.Result(1, List.of(1L), List.of()));
         then(transitionService).should(times(2)).transition(any(), eq(NOW));
     }
 
@@ -80,7 +80,7 @@ class RoomStatusReconcilerTest {
     void givenNoCandidates_whenReconcile_thenZero() {
         given(roomReader.getReconcilable()).willReturn(List.of());
 
-        assertThat(reconciler.reconcile(NOW)).isZero();
+        assertThat(reconciler.reconcile(NOW)).isEqualTo(new RoomStatusReconciler.Result(0, List.of(), List.of()));
     }
 
     @Test

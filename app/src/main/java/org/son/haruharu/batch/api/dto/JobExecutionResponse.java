@@ -3,6 +3,8 @@ package org.son.haruharu.batch.api.dto;
 import java.time.LocalDateTime;
 import java.util.List;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import org.son.haruharu.batch.roomreconcile.RoomFailureReport;
 import org.springframework.batch.core.job.JobExecution;
 
 /**
@@ -19,7 +21,8 @@ public record JobExecutionResponse(
         LocalDateTime createTime,
         LocalDateTime startTime,
         LocalDateTime endTime,
-        List<StepExecutionResponse> steps
+        List<StepExecutionResponse> steps,
+        @JsonInclude(JsonInclude.Include.NON_NULL) RoomFailureReport roomFailures
 ) {
     public static JobExecutionResponse from(JobExecution execution) {
         String exitMessage = execution.getExitStatus().getExitDescription();
@@ -33,6 +36,7 @@ public record JobExecutionResponse(
                 execution.getCreateTime(),
                 execution.getStartTime(),
                 execution.getEndTime(),
-                execution.getStepExecutions().stream().map(StepExecutionResponse::from).toList());
+                execution.getStepExecutions().stream().map(StepExecutionResponse::from).toList(),
+                RoomFailureReport.from(execution.getExecutionContext()));
     }
 }

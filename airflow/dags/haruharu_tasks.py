@@ -7,13 +7,17 @@ DAG 파일이 아니므로 .airflowignore 로 dag-processor 파싱 대상에서 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 import requests
 from airflow.sdk import Connection, PokeReturnValue
 from airflow.sdk.exceptions import AirflowException, AirflowFailException
 
 from haruharu_batch import (
+    ROOM_RECONCILE_JOB_NAME,
+    TERMINAL_FAILURE_STATUSES,
     TOKEN_HEADER,
+    BatchExecutionFailed,
     build_start_request,
     build_status_url,
     classify_status_http_failure,
@@ -50,14 +54,21 @@ def start_batch_job(job_name: str, bucket: str, timeout_seconds: float = HTTP_TI
     except requests.RequestException as e:
         # 앱이 내려가 있거나 네트워크 오류 — 재시도 대상(지수 백오프). 앱이 올라오면 같은 bucket 으로 멱등 재호출된다.
         raise AirflowException(f"배치 트리거 API 연결 실패: {e}") from e
+    if job_name == ROOM_RECONCILE_JOB_NAME and response.status_code in (408, 429):
+        raise AirflowException(f"방 배치 요청 재시도 필요: http={response.status_code}")
     payload = _json_or_empty(response)
     execution_id = interpret_start_response(response.status_code, payload)
+    # 동기 POST에서 이미 확인된 잡 실패를 후속 조회 오류로 덮지 않는다.
+    status = payload["data"].get("status")
+    if job_name == ROOM_RECONCILE_JOB_NAME and status in TERMINAL_FAILURE_STATUSES:
+        raise BatchExecutionFailed(execution_id, status)
     log.info("배치 시작 응답: job=%s http=%s bucket=%s execution_id=%s outcome=%s",
              job_name, response.status_code, bucket, execution_id, (payload.get("data") or {}).get("outcome"))
     return execution_id
 
 
-def poke_batch_execution(execution_id: int, timeout_seconds: float = HTTP_TIMEOUT_SECONDS) -> PokeReturnValue:
+def poke_batch_execution(execution_id: int, timeout_seconds: float = HTTP_TIMEOUT_SECONDS, *,
+                         on_completed: Callable[[dict], None] | None = None) -> PokeReturnValue:
     """COMPLETED 까지 폴링하는 센서 본문. FAILED 등 실패 종료면 즉시 실패(재시도 없음 — 잡은 이미 끝났다).
 
     조회 자체의 일시 장애(연결 오류·5xx·429)는 실패가 아니라 '아직 모름' 이다 — 다음 poke 로 넘기고 센서 timeout 이 상한이다.
@@ -84,6 +95,8 @@ def poke_batch_execution(execution_id: int, timeout_seconds: float = HTTP_TIMEOU
         log.warning("상태 조회 본문이 JSON 이 아니다(다음 poke 에서 재시도)")
         return PokeReturnValue(is_done=False)
     decision = interpret_status_response(body)
+    if decision.is_done and on_completed:
+        on_completed(body["data"])
     return PokeReturnValue(is_done=decision.is_done, xcom_value=decision.status)
 
 

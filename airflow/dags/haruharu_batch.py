@@ -109,6 +109,15 @@ class PollDecision:
     status: str
 
 
+class BatchExecutionFailed(AirflowFailException):
+    """조회 자체의 오류와 구분할 수 있는 Spring Batch 종료 결과."""
+
+    def __init__(self, execution_id: int, status: str):
+        self.execution_id = execution_id
+        self.status = status
+        super().__init__(f"배치 실행 실패: execution_id={execution_id} status={status}")
+
+
 def interpret_status_response(body: dict[str, Any]) -> PollDecision:
     """상태 응답 → 센서 판정. COMPLETED 면 완료, 실행 중이면 계속 폴링, 실패 종료면 즉시 실패."""
     data = (body or {}).get("data") or {}
@@ -121,7 +130,5 @@ def interpret_status_response(body: dict[str, Any]) -> PollDecision:
     if status in RUNNING_STATUSES:
         return PollDecision(is_done=False, status=status)
     if status in TERMINAL_FAILURE_STATUSES:
-        raise AirflowFailException(
-            f"배치 실행이 {status} 로 끝났다: execution_id={data.get('execution_id')} exit={data.get('exit_code')} "
-            f"message={(data.get('exit_message') or '')[:300]}")
+        raise BatchExecutionFailed(data.get("execution_id"), status)
     raise AirflowFailException(f"알 수 없는 배치 상태: {status}")

@@ -26,9 +26,11 @@ public class RoomReconcileJobTasklet implements Tasklet {
 
     @Override
     public RepeatStatus execute(StepContribution contribution, ChunkContext chunkContext) {
-        int changed = roomStatusReconciler.reconcile(LocalDateTime.now(clock));
-        contribution.incrementWriteCount(changed);
-        logger.info("방 status 전이 완료: {}개 방", changed);
+        RoomStatusReconciler.Result result = roomStatusReconciler.reconcile(LocalDateTime.now(clock));
+        RoomFailureReport.recordIn(contribution.getStepExecution().getJobExecution().getExecutionContext(), result);
+        contribution.incrementWriteCount(result.changed());
+        logger.info("방 status 전이 완료: {}개 방, 전이 실패: {}건, 최종선택 확정 실패: {}건",
+                result.changed(), result.failedTransitions().size(), result.failedResolutions().size());
         return RepeatStatus.FINISHED;
     }
 }
