@@ -3,7 +3,8 @@
   매 5분(KST) ──▶ start_job : POST /internal/batch/jobs/roomReconcileJob/executions {bucket=KST 5분 내림 "yyyy-MM-ddTHH:mm"}
                                (HTTP 20s, retries 2, 지수 백오프 15s~ 상한 30s — 트리거 API 가 멱등이라 재시도가 안전)
                  ──▶ wait_job  : GET /internal/batch/executions/{id} 15초 폴링(HTTP 10s), 90초 상한 (reschedule 모드)
-                 실패          : 태스크 on_failure_callback → 장애가 30분의 새 배수를 넘은 첫 run 에서만 알림(30분마다 1건)
+                 실패          : 최종 실패 즉시 알림, 동일 장애는 30분 간격으로 재알림
+                 완료          : 방별 부분 실패 확인, 정상화 시 복구 알림 1회
 
 **run 예산 ≤ 4분.** 최악(시도 3회 × HTTP 20s + 재시도 대기 2회 × 상한 30s + 센서 90s + 마지막 poke 10s = 220s)도 주기(5분)
 안에 끝나야 max_active_runs=1 에서 다음 run 이 밀리지 않는다. 남는 1분은 스케줄링·큐 대기 여유다(테스트로 고정).
@@ -45,9 +46,7 @@ POKE_HTTP_TIMEOUT_SECONDS = 10
     max_active_runs=1,           # 앞 run 이 늦으면 다음 run 은 기다린다. 그 사이 구간은 앱 cron 폴백이 처리한다
     default_args={
         "owner": "haruharu-be",
-        # 태스크 레벨 콜백이어야 한다 — 억제 판단에 쓰는 prev_start_date_success 는 태스크 컨텍스트에만 있다.
-        # (DAG 레벨 on_failure_callback 은 dag-processor 에서 돌고 그 값이 없다.) 태스크 콜백은 태스크를 실행한 프로세스
-        # (LocalExecutor = scheduler 컨테이너)에서 돌므로 웹훅 URL 이 scheduler 에도 주입돼 있어야 한다.
+        # 태스크가 최종 실패한 경우만 호출된다. LocalExecutor의 scheduler에 웹훅을 설정한다.
         "on_failure_callback": haruharu_alerts.room_reconcile_task_failed,
     },
     tags=["haruharu", "spring-batch", "room"],
@@ -76,7 +75,10 @@ def room_reconcile():
     @task.sensor(poke_interval=15, timeout=90, mode="reschedule", retries=0)
     def wait_job(execution_id: int) -> PokeReturnValue:
         """COMPLETED 까지 폴링. FAILED 등 실패 종료면 즉시 실패(재시도 없음 — 잡은 이미 끝났고, 다음 주기·앱 cron 이 재시작한다)."""
-        return poke_batch_execution(execution_id, timeout_seconds=POKE_HTTP_TIMEOUT_SECONDS)
+        def report(data: dict) -> None:
+            haruharu_alerts.room_reconcile_completed(get_current_context(), execution_id, data.get("room_failures"))
+
+        return poke_batch_execution(execution_id, timeout_seconds=POKE_HTTP_TIMEOUT_SECONDS, on_completed=report)
 
     wait_job(start_job())
 

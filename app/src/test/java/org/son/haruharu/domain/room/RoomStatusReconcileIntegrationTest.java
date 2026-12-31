@@ -44,7 +44,7 @@ class RoomStatusReconcileIntegrationTest {
         Room saved = persistScheduledRoom(startsAt);
         assertThat(saved.status()).isEqualTo(RoomStatus.PENDING);
 
-        int changed = reconciler.reconcile(LocalDateTime.now());
+        int changed = reconciler.reconcile(LocalDateTime.now()).changed();
 
         assertThat(changed).isPositive();
         assertThat(roomReader.findById(saved.id()).orElseThrow().status()).isEqualTo(RoomStatus.ACTIVE);
@@ -56,7 +56,7 @@ class RoomStatusReconcileIntegrationTest {
         persistScheduledRoom(LocalDateTime.now().minusHours(1));
 
         reconciler.reconcile(LocalDateTime.now());
-        int secondRun = reconciler.reconcile(LocalDateTime.now());
+        int secondRun = reconciler.reconcile(LocalDateTime.now()).changed();
 
         assertThat(secondRun).isZero();
     }

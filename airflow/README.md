@@ -69,7 +69,7 @@ REST API(v2)는 `POST /auth/token {username,password}` 로 JWT 를 받아 `Autho
 | `HARUHARU_ALERT_SLACK_WEBHOOK_URL` | 비우면 알림은 로그로만. **Slack 또는 Discord** Incoming Webhook URL — URL 로 판별해 본문 형식(`text` / `content`, Discord 2000자)을 맞춘다(#411). 필드 화이트리스트만 전송(예외 원문·exit_message 는 싣지 않는다) |
 | `HARUHARU_CLEANUP_DEADLINE_MINUTES` | 데드라인(기본 15). 로컬 실험 시 1~2 |
 | `HARUHARU_ALERT_DEADLINE_INCLUDE_BACKFILL` | 기본 false. 백필 실행의 데드라인 초과(구조적으로 항상 초과)를 알릴지 |
-| `HARUHARU_RECONCILE_ALERT_PERIOD_MINUTES` | `room_reconcile` 실패 알림 주기(기본 30). '마지막 성공 이후 이 분' 부터 이 간격마다 한 번. 로컬 실험 시 5~10 |
+| `HARUHARU_RECONCILE_ALERT_PERIOD_MINUTES` | `room_reconcile` 동일 장애 재알림 간격(분). 최초 알림은 즉시 발송하며 기본값은 30분이다. 양의 정수가 아니면 기본값을 쓴다. |
 
 ## 알림은 어디까지 Airflow 가 하나
 
@@ -77,7 +77,8 @@ REST API(v2)는 `POST /auth/token {username,password}` 로 JWT 를 받아 `Autho
 |---|---|
 | 태스크 실패(재시도 소진), DAG Run 실패 | Airflow `on_failure_callback` → `haruharu_alerts.dag_failed` → 로그 + Slack/Discord 웹훅 |
 | 04:15 까지 미완료 | Airflow Deadline Alert → `haruharu_alerts.deadline_missed` (triggerer) |
-| `room_reconcile` 태스크 실패(재시도 소진) | 태스크 `on_failure_callback` → `haruharu_alerts.room_reconcile_task_failed` (scheduler) — 아래 억제 규칙 통과 시에만 웹훅 |
+| `room_reconcile` 태스크 실패(재시도 소진) | 태스크 최종 실패 콜백에서 즉시 통지하고 같은 장애가 지속되면 주기적으로 알린다. |
+| `room_reconcile` 완료 | `wait_job`에서 단계별 실패 방을 확인하고 부분 실패 또는 배치 정상화를 알린다. |
 | **Airflow 스케줄러/triggerer 자체가 죽음** | Airflow 는 못 알린다. ECS 헬스체크(`/api/v2/monitor/health`) + CloudWatch, 또는 Datadog 로그 부재 감지 — 인프라 이슈 |
 
 "감시자를 감시하는 건 한 단계 바깥에 둔다."
@@ -107,7 +108,8 @@ REST API(v2)는 `POST /auth/token {username,password}` 로 JWT 를 받아 `Autho
 ```text
 매 5분(KST) ──▶ start_job : POST .../jobs/roomReconcileJob/executions {"bucket": "2026-10-02T14:05"}  (HTTP 20s, retries 2, 대기 상한 30s)
              ──▶ wait_job  : GET .../executions/{id} 15초 폴링(HTTP 10s), 90초 상한 (reschedule)
-             실패          : 태스크 on_failure_callback → 억제 규칙 통과 시에만 웹훅 (데드라인 없음)
+             최종 실패     → 요청 실패, 실행 실패, 상태 조회 실패를 구분해 알림
+             완료          → 부분 실패 확인, 정상화 시 복구 알림 1회
 ```
 
 | 항목 | `notification_cleanup` | `room_reconcile` |
@@ -115,8 +117,8 @@ REST API(v2)는 `POST /auth/token {username,password}` 로 JWT 를 받아 `Autho
 | 주기 | 매일 04:00 | 매 5분 |
 | bucket | KST 날짜 `yyyy-MM-dd` (`bucket_for`) | KST 5분 내림 `yyyy-MM-ddTHH:mm` (`five_minute_bucket_for`) |
 | 앱 `@Scheduled` 런처 | **끔** (`NOTIFICATION_CLEANUP_SCHEDULER_ENABLED=false`) | **켜 둠** (`ROOM_RECONCILE_ENABLED=true`, 45초 `*/5`) — 폴백 |
-| 실패 알림 | DAG 콜백, run 마다 | 태스크 콜백, 장애 지속 시 주기당 1건 |
-| 데드라인 | logical_date + 15분 | 없음 — 대신 run 최악 소요 ≤ 4분(시도 3×20s + 대기 2×30s + 센서 90s + poke 10s = 220s)을 테스트로 고정 |
+| 실패 알림 | DAG 콜백, run 마다 | 최초 즉시, 같은 장애가 계속되면 기본 30분마다 1건 |
+| 데드라인 | logical_date + 15분 | 없음 — 배치 HTTP 요청과 재시도·폴링 예산 ≤ 4분(시도 3×20s + 대기 2×30s + 센서 90s + poke 10s = 220s)을 테스트로 고정 |
 | 백필 | 의미 있음(날짜별 정리) | 의미 없음(잡은 실제 시각으로 reconcile) — `catchup=False` |
 
 **앱 cron 을 끄지 않는 이유.** 이 잡은 매칭 성사(MatchResult·DIRECT 채팅·성사 푸시)를 포함한다. 앱 cron 을 끄면 Airflow 장애가 곧
@@ -125,15 +127,28 @@ REST API(v2)는 `POST /auth/token {username,password}` 로 JWT 를 받아 `Autho
 bucket 문자열이 한 글자라도 다르면 별개 JobInstance 가 되어 같은 구간이 두 번 돈다 — 그래서 양쪽 테스트가 같은 시각·같은 문자열을 고정한다
 (`RoomReconcileJobLauncherTest` ↔ `TestFiveMinuteBucketFor`).
 
-**알림 억제 (상태 없음).** 5분 DAG 를 run 마다 알리면 앱 장애 1시간에 12건이다. 태스크 컨텍스트의 `prev_start_date_success`
-(마지막 성공 run 의 시작 시각)로 `outage = 이번 logical_date − 그 시각` 을 구하고, `ti.get_previous_dagrun()` 으로 직전 run 의 outage 도 구해
-`floor(outage / period)`(period 기본 30분)가 **직전 run 보다 커진 run** — period 의 새 배수를 처음 넘은 run — 에서만 알린다 →
-장애 30·60·90분… 에 한 건씩. 좁은 시간 창(`outage % period < 5분`)으로 판단하면 run 이 밀려 10분 간격이 될 때 창을 계속 놓쳐
-지속 장애를 영영 못 알린다(Codex 리뷰로 발견) — 경계 통과로 판단해 run 간격과 무관하게 주기마다 한 번은 반드시 알린다.
-30분 안에 회복하면 알리지 않는다(그동안은 앱 cron 이 처리). 이전 성공이 아예 없으면 첫 실패와 이후 벽시계 period 경계마다,
-수동 run(`run_type=manual`, logical_date 를 지정한 API 트리거 포함)은 항상 알린다. pendulum 날짜 차이(`Interval`)는 `%`·`//` 가
-`AttributeError` 라 초 단위로만 계산한다. 이 값은 태스크 컨텍스트에만 있어서 **DAG 콜백이 아니라 태스크 콜백**이고,
-태스크 콜백은 태스크를 실행한 프로세스(LocalExecutor = scheduler)에서 돌므로 **웹훅을 scheduler 에도 주입**해야 한다.
+### 방 배치 운영 알림 (#566)
+
+`HARUHARU_ALERT_SLACK_WEBHOOK_URL`이 있으면 Slack 또는 Discord로 보낸다. 미설정 시 구조화 로그만 남긴다.
+알림의 `run_id`는 Airflow 실행, `execution_id`는 Spring Batch 실행을 가리킨다. `bucket`은 KST 5분 구간이다.
+
+| 이벤트 | 발송 시점과 운영자 확인 사항 |
+|---|---|
+| `ROOM_RECONCILE_START_FAILED` | 연결 오류, HTTP 408·409·429·5xx 등은 최초 포함 최대 3회 요청한다. 최종 실패 시 바로 알린다. 인증 오류 등 재시도할 수 없는 요청은 첫 실패에 알린다. 앱 스케줄러가 처리했을 수 있으므로 해당 구간의 실행 이력을 확인한다. |
+| `ROOM_RECONCILE_JOB_FAILED` | 시작 응답 또는 상태 조회에서 `FAILED` 등 실패 종료가 확인되면 바로 알린다. 실행 ID로 원인을 확인한 후 재시작 가능 여부를 판단한다. |
+| `ROOM_RECONCILE_POLL_FAILED` | 상태 조회 거부·센서 시간 초과·부분 실패 응답 형식 오류로 결과를 확인할 수 없다. 실행 이력부터 대조한다. |
+| `ROOM_RECONCILE_PARTIAL_FAILED` | 잡은 `COMPLETED`지만 일부 방에서 상태 전이나 최종 선택 확정이 실패했다. 중복을 뺀 실패 방 수와 단계별 방 ID를 최대 10개씩 보낸다. 전체 목록은 내부 `GET /internal/batch/executions/{id}`의 `data.room_failures.transition`과 `resolve`에서 조회한다. |
+| `ROOM_RECONCILE_RECOVERED` | 장애 이후 부분 실패가 없는 정기 실행이 처음 완료됐을 때 한 번 보낸다. 이전에 실패한 방의 매칭 결과는 별도로 확인한다. 이미 완료한 구간을 재요청하면 기존 실행을 반환한다. |
+
+**재알림 기준**  정기 실행은 `max_active_runs=1`로 직렬화하고 Airflow Variable `haruharu_room_reconcile_incident`에
+장애 시작 시각, 마지막 통지 시각, 장애 유형과 단계별 실패 방 ID를 기록한다. 별도 초기화는 필요 없다.
+같은 유형과 같은 대상이면 마지막 통지 실행부터 30분 이상 지난 첫 실행에만 다시 알린다.
+예를 들어 14시 5분에 처음 실패했다면 즉시 알리고, 계속 실패할 때 14시 35분에 다시 알린다.
+장애 유형이나 실패 대상이 바뀌면 바로 알린다. 수동 실행·백필은 실패를 즉시 알리고 정기 실행의 장애 상태를 변경하지 않는다.
+
+**운영 범위**  웹훅 실패 시 다음 실행에서 관측한 상태로 다시 통지를 시도한다. 상태 저장소 장애 시 중복 알림이 생길 수 있다.
+이 정책은 Airflow가 관측한 실행에 적용된다. Airflow 자체가 중단됐거나 앱에서만 실행된 작업은 별도 감시가 필요하다.
+부분 실패 이력은 앱 변경분을 적용한 뒤부터 기록된다. 기존 실행과 정상 실행에는 `room_failures`가 없다.
 
 공통 HTTP 본문(`start_batch_job`·`poke_batch_execution`)과 Pool 은 `haruharu_tasks.py` 로 분리돼 두 DAG 가 공유한다.
 

@@ -72,11 +72,12 @@ def test_worst_case_run_fits_within_schedule_interval(dag):
 
 
 def test_failure_alert_is_task_level_and_throttled(dag):
-    # 억제 판단에 쓰는 prev_start_date_success 는 태스크 컨텍스트에만 있다 — DAG 레벨 콜백(dag-processor)엔 없다.
+    # 최초 요청과 재시도 사이에는 알리지 않고 최종 실패만 통지한다.
     for task_id in ("start_job", "wait_job"):
         callbacks = dag.get_task(task_id).on_failure_callback
         callbacks = callbacks if isinstance(callbacks, list) else [callbacks]
         assert haruharu_alerts.room_reconcile_task_failed in callbacks
+        assert not dag.get_task(task_id).on_retry_callback
     # DAG 레벨 콜백까지 걸면 run 마다 억제 없이 한 번 더 알린다
     assert not dag.on_failure_callback
 
@@ -84,3 +85,22 @@ def test_failure_alert_is_task_level_and_throttled(dag):
 def test_no_deadline_alert(dag):
     # 데드라인은 run 마다 걸려 억제 규칙을 우회한다. 실행 시간 상한은 HTTP 타임아웃·재시도·센서 timeout 이 보장한다.
     assert not dag.deadline
+
+
+def test_completed_sensor_forwards_partial_failures_with_execution_id(monkeypatch):
+    from unittest.mock import Mock
+
+    import haruharu_tasks
+
+    received = Mock()
+    failures = {"transition": [7], "resolve": []}
+    sensor = room_reconcile.room_reconcile().get_task("wait_job").python_callable
+    monkeypatch.setattr(room_reconcile, "get_current_context", lambda: {"dag_id": "room_reconcile"})
+    monkeypatch.setattr(haruharu_alerts, "room_reconcile_completed", received)
+    monkeypatch.setattr(haruharu_tasks, "app_connection", lambda: ("http://test", "test"))
+    response = Mock(status_code=200)
+    response.json.return_value = {"data": {"status": "COMPLETED", "room_failures": failures}}
+    monkeypatch.setattr("requests.get", lambda *args, **kw: response)
+    result = sensor(42)
+    assert result.is_done and result.xcom_value == "COMPLETED"
+    received.assert_called_once_with({"dag_id": "room_reconcile"}, 42, failures)
